@@ -1,11 +1,14 @@
 use std::collections::{BTreeSet, HashSet};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
-    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_ROTATION, DISPLAYCONFIG_ROTATION_ROTATE270,
+    DISPLAYCONFIG_ROTATION_ROTATE90, DISPLAYCONFIG_TARGET_PREFERRED_MODE,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
     DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX,
@@ -16,7 +19,9 @@ use windows_sys::Win32::Devices::Display::{
 };
 use windows_sys::Win32::Foundation::RECTL;
 use windows_sys::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsExW, CDS_FULLSCREEN,
+    ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsExW, GetMonitorInfoW,
+    MonitorFromWindow, CDS_FULLSCREEN, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST,
     DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE,
     DISP_CHANGE_BADDUALVIEW, DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM,
     DISP_CHANGE_FAILED, DISP_CHANGE_NOTUPDATED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
@@ -70,15 +75,43 @@ impl MonitorInfo {
         let primary_tag = if self.is_primary { " [Principal]" } else { "" };
         format!("Pantalla {}{}", index + 1, primary_tag)
     }
+}
 
-    /// Comprueba si una coordenada de pantalla cae dentro de los límites de este monitor.
-    pub fn contains_point(&self, x: i32, y: i32) -> bool {
-        let m = self.current_mode;
-        x >= m.pos_x
-            && x < m.pos_x + m.width as i32
-            && y >= m.pos_y
-            && y < m.pos_y + m.height as i32
+/// Rectángulo físico en vivo de un monitor (coordenadas del escritorio virtual).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub device_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+unsafe fn monitor_rect_from_handle(hmon: HMONITOR) -> Option<MonitorRect> {
+    if hmon.is_null() {
+        return None;
     }
+    let mut info: MONITORINFOEXW = zeroed();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) == 0 {
+        return None;
+    }
+    let rc = info.monitorInfo.rcMonitor;
+    Some(MonitorRect {
+        device_name: from_wide_slice(&info.szDevice),
+        x: rc.left,
+        y: rc.top,
+        width: (rc.right - rc.left).max(0) as u32,
+        height: (rc.bottom - rc.top).max(0) as u32,
+    })
+}
+
+/// Devuelve el monitor (posición y tamaño actuales) donde se encuentra la ventana indicada.
+pub fn monitor_for_window(hwnd: isize) -> Option<MonitorRect> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe { monitor_rect_from_handle(MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST)) }
 }
 
 /// Resultado de un cambio de resolución exitoso.
@@ -117,13 +150,83 @@ fn query_mode_internal(device_name: &str, mode_num: u32) -> Option<(DisplayMode,
         let mode = DisplayMode {
             width: dm.dmPelsWidth,
             height: dm.dmPelsHeight,
-            hz: dm.dmDisplayFrequency.max(60),
+            hz: normalize_reported_hz(dm.dmDisplayFrequency),
             bpp: dm.dmBitsPerPel.max(32),
             pos_x: pos.x,
             pos_y: pos.y,
         };
         Some((mode, dm))
     }
+}
+
+/// `0` y `1` significan "frecuencia predeterminada del hardware"; se muestran como 60 Hz.
+fn normalize_reported_hz(hz: u32) -> u32 {
+    if hz <= 1 {
+        60
+    } else {
+        hz
+    }
+}
+
+/// Ajusta un tamaño de panel (siempre horizontal) a la orientación actual del escritorio.
+fn oriented_size(width: u32, height: u32, rotation: DISPLAYCONFIG_ROTATION) -> (u32, u32) {
+    if rotation == DISPLAYCONFIG_ROTATION_ROTATE90 || rotation == DISPLAYCONFIG_ROTATION_ROTATE270 {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+/// Decide la resolución nativa: el modo preferido del panel (EDID) manteniendo los Hz del usuario si existen.
+fn resolve_native_mode(
+    reg_mode: DisplayMode,
+    preferred: Option<(u32, u32, u32)>,
+    supports: impl Fn(u32, u32, u32) -> bool,
+) -> DisplayMode {
+    let Some((pw, ph, phz)) = preferred else {
+        return reg_mode;
+    };
+    if pw == 0 || ph == 0 || (pw == reg_mode.width && ph == reg_mode.height) {
+        return reg_mode;
+    }
+    let hz = if supports(pw, ph, reg_mode.hz) {
+        reg_mode.hz
+    } else {
+        normalize_reported_hz(phz)
+    };
+    DisplayMode {
+        width: pw,
+        height: ph,
+        hz,
+        ..reg_mode
+    }
+}
+
+/// Consulta en CCD el modo preferido del panel físico (ancho, alto, Hz) ya orientado.
+unsafe fn query_preferred_mode(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    device_name: &str,
+) -> Option<(u32, u32, u32)> {
+    let idx = find_path_for_device(paths, device_name)?;
+    let path = &paths[idx];
+    let mut pref: DISPLAYCONFIG_TARGET_PREFERRED_MODE = zeroed();
+    pref.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+        size: size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32,
+        adapterId: path.targetInfo.adapterId,
+        id: path.targetInfo.id,
+    };
+    if DisplayConfigGetDeviceInfo(&mut pref.header) != 0 || pref.width == 0 || pref.height == 0 {
+        return None;
+    }
+    let sync = pref.targetMode.targetVideoSignalInfo.vSyncFreq;
+    let hz = if sync.Denominator > 0 {
+        (sync.Numerator as f64 / sync.Denominator as f64).round() as u32
+    } else {
+        0
+    };
+    let (w, h) = oriented_size(pref.width, pref.height, path.targetInfo.rotation);
+    Some((w, h, hz))
 }
 
 /// Consulta el modo actual del monitor indicado.
@@ -141,6 +244,7 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     let mut dev_index = 0u32;
 
     unsafe {
+        let ccd_paths = query_active_ccd_config(QDC_ONLY_ACTIVE_PATHS).map(|(paths, _)| paths);
         loop {
             let mut dd: DISPLAY_DEVICEW = zeroed();
             dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
@@ -181,8 +285,8 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
             let reg_mode = query_registry_mode(&device_name).unwrap_or(current_mode);
 
             let mut supported_resolutions = HashSet::new();
+            let mut supported_modes: HashSet<(u32, u32, u32)> = HashSet::new();
             let mut all_hz_set: BTreeSet<u32> = BTreeSet::new();
-            let mut max_16_9: Option<DisplayMode> = None;
 
             let mut mode_idx = 0u32;
             loop {
@@ -202,46 +306,25 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
                 let hz = dm.dmDisplayFrequency;
 
                 supported_resolutions.insert((w, h));
+                supported_modes.insert((w, h, normalize_reported_hz(hz)));
                 if hz > 1 {
                     all_hz_set.insert(hz);
-                }
-
-                // Guarda el modo 16:9 de mayor tamaño y frecuencia como candidato nativo
-                let ratio_diff = ((w as f64 / h as f64) - (16.0 / 9.0)).abs();
-                if ratio_diff < 0.02 {
-                    let candidate = DisplayMode {
-                        width: w,
-                        height: h,
-                        hz: hz.max(60),
-                        bpp: dm.dmBitsPerPel,
-                        pos_x: current_mode.pos_x,
-                        pos_y: current_mode.pos_y,
-                    };
-                    match max_16_9 {
-                        None => max_16_9 = Some(candidate),
-                        Some(prev) => {
-                            if (w * h > prev.width * prev.height)
-                                || (w == prev.width && h == prev.height && hz > prev.hz)
-                            {
-                                max_16_9 = Some(candidate);
-                            }
-                        }
-                    }
                 }
             }
 
             let mut all_supported_hz: Vec<u32> = all_hz_set.into_iter().collect();
             all_supported_hz.sort_by(|a, b| b.cmp(a));
             if all_supported_hz.is_empty() {
-                all_supported_hz.push(current_mode.hz.max(60));
+                all_supported_hz.push(current_mode.hz);
             }
 
-            let reg_ratio = reg_mode.width as f64 / reg_mode.height.max(1) as f64;
-            let native_mode = if reg_ratio >= 1.55 {
-                reg_mode
-            } else {
-                max_16_9.unwrap_or(reg_mode)
-            };
+            // El modo preferido del panel evita confundir la nativa en monitores verticales, 4:3 o con súper resolución
+            let preferred = ccd_paths
+                .as_ref()
+                .and_then(|paths| query_preferred_mode(paths, &device_name));
+            let native_mode = resolve_native_mode(reg_mode, preferred, |w, h, hz| {
+                supported_modes.contains(&(w, h, hz))
+            });
 
             monitors.push(MonitorInfo {
                 device_name,
@@ -365,7 +448,16 @@ fn verify_applied_ccd_result(
     height: u32,
     start: Instant,
 ) -> Option<DisplayChangeResult> {
-    let verified = query_current_mode(device_name)?;
+    // Algunos controladores tardan unos milisegundos en reflejar el modo nuevo: se reintenta antes de
+    // declarar fallo para no aplicar un segundo cambio (y un parpadeo extra) con otro motor.
+    let mut verified = query_current_mode(device_name)?;
+    for _ in 0..6 {
+        if verified.width == width && verified.height == height {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+        verified = query_current_mode(device_name)?;
+    }
     if verified.width != width || verified.height != height {
         return None;
     }
@@ -658,7 +750,7 @@ pub fn apply_resolution(
             let verified = query_current_mode(device_name).unwrap_or(DisplayMode {
                 width,
                 height,
-                hz: target_hz.unwrap_or(base_dm.dmDisplayFrequency),
+                hz: target_hz.unwrap_or(normalize_reported_hz(base_dm.dmDisplayFrequency)),
                 bpp: base_dm.dmBitsPerPel,
                 pos_x: base_dm.Anonymous1.Anonymous2.dmPosition.x,
                 pos_y: base_dm.Anonymous1.Anonymous2.dmPosition.y,
@@ -769,7 +861,10 @@ pub fn restore_native(
                 apply_mode,
             )
         } else {
-            apply_resolution(device_name, 1920, 1080, None, false, apply_mode)
+            Err(DisplayError {
+                not_registered: false,
+                message: "No se pudo determinar la resolución nativa de este monitor.".to_string(),
+            })
         }
     }
 }
@@ -824,5 +919,61 @@ mod tests {
     fn compute_virtual_region_centered_preserves_aspect_ratio() {
         let rc = compute_virtual_region(1440, 1080, 1920, 1080, false);
         assert_eq!((rc.left, rc.top, rc.right, rc.bottom), (240, 0, 1680, 1080));
+    }
+
+    #[test]
+    fn compute_virtual_region_handles_odd_and_taller_sources() {
+        // 5:4 en panel 16:10 con medidas impares: centrado y dentro de los límites
+        let rc = compute_virtual_region(1281, 1025, 1920, 1200, false);
+        assert!(rc.left >= 0 && rc.right <= 1920 && rc.top >= 0 && rc.bottom <= 1200);
+        assert_eq!(rc.bottom - rc.top, 1200);
+        assert!((rc.left - (1920 - rc.right)).abs() <= 1);
+
+        // Fuente más alta que el panel en proporción: franjas arriba y abajo
+        let rc = compute_virtual_region(1920, 1080, 1280, 1024, false);
+        assert_eq!((rc.left, rc.right), (0, 1280));
+        assert_eq!(rc.bottom - rc.top, 720);
+        assert_eq!(rc.top, 152);
+    }
+
+    #[test]
+    fn oriented_size_swaps_for_portrait_rotation() {
+        assert_eq!(oriented_size(1920, 1080, DISPLAYCONFIG_ROTATION_ROTATE90), (1080, 1920));
+        assert_eq!(oriented_size(1920, 1080, DISPLAYCONFIG_ROTATION_ROTATE270), (1080, 1920));
+        assert_eq!(oriented_size(1920, 1080, 1), (1920, 1080));
+    }
+
+    #[test]
+    fn native_mode_prefers_panel_mode_and_keeps_user_refresh() {
+        let reg = DisplayMode {
+            width: 1440,
+            height: 1080,
+            hz: 144,
+            ..DisplayMode::default()
+        };
+        // Sin modo preferido se usa el del registro
+        assert_eq!(resolve_native_mode(reg, None, |_, _, _| true), reg);
+
+        // Panel 2560×1440 que admite 144 Hz: conserva los Hz del usuario
+        let n = resolve_native_mode(reg, Some((2560, 1440, 60)), |w, h, hz| {
+            (w, h, hz) == (2560, 1440, 144)
+        });
+        assert_eq!((n.width, n.height, n.hz), (2560, 1440, 144));
+
+        // Si esos Hz no existen en la nativa se usan los del panel
+        let n = resolve_native_mode(reg, Some((2560, 1440, 60)), |_, _, _| false);
+        assert_eq!((n.width, n.height, n.hz), (2560, 1440, 60));
+
+        // Monitor vertical o 5:4: nunca se fuerza un modo 16:9
+        let portrait = DisplayMode {
+            width: 1080,
+            height: 1920,
+            hz: 60,
+            ..DisplayMode::default()
+        };
+        assert_eq!(
+            resolve_native_mode(portrait, Some((1080, 1920, 60)), |_, _, _| true),
+            portrait
+        );
     }
 }

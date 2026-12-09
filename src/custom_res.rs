@@ -1,10 +1,14 @@
 use std::ffi::{c_void, CString};
 use std::mem::{size_of, transmute, zeroed};
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
+use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -116,7 +120,8 @@ impl NvApiSession {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let module = LoadLibraryW(dll_wide.as_ptr());
+        // Solo se busca en System32 para impedir que una DLL plantada junto al `.exe` portable se cargue
+        let module = LoadLibraryExW(dll_wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module.is_null() {
             return Err("No se encontró nvapi64.dll en el sistema.".to_string());
         }
@@ -245,7 +250,7 @@ pub fn create_nvidia_custom_resolution(
             version: (size_of::<NvTimingInput>() as u32) | (1 << 16),
             width: native_w.max(width),
             height: native_h.max(height),
-            rr: hz.max(60) as f32,
+            rr: normalize_hz(hz) as f32,
             flag: [0; 3],
             timing_type: 0,
         };
@@ -321,39 +326,74 @@ fn explain_nvapi_error(code: i32, width: u32, height: u32, hz: u32) -> String {
     }
 }
 
+/// Frecuencia segura para el driver: valores 0/1 (predeterminado) o absurdos se tratan como 60 Hz.
+pub fn normalize_hz(hz: u32) -> u32 {
+    if (24..=1000).contains(&hz) {
+        hz
+    } else {
+        60
+    }
+}
+
+const NVIDIA_PANEL_APP_ID: &str = "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj";
+const AMD_PANEL_APP_ID: &str = "AdvancedMicroDevicesInc-2.AMDRadeonSoftware_0a9344xs7nr4m";
+
+/// Comprueba si un paquete de la Tienda está instalado para el usuario actual (carpeta en `%LOCALAPPDATA%\Packages`).
+fn store_package_installed(package_family: &str) -> bool {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("Packages").join(package_family).is_dir())
+        .unwrap_or(false)
+}
+
+/// Busca un ejecutable clásico del panel dentro de `Program Files`.
+fn program_files_exe(relative: &str) -> Option<PathBuf> {
+    ["ProgramW6432", "ProgramFiles"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|base| PathBuf::from(base).join(relative))
+        .find(|p| p.is_file())
+}
+
+fn spawn_hidden(cmd: &mut Command) -> bool {
+    cmd.creation_flags(CREATE_NO_WINDOW).spawn().is_ok()
+}
+
+fn open_store_app(package_family: &str, app_id: &str) -> bool {
+    store_package_installed(package_family)
+        && spawn_hidden(
+            Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{}!{}", package_family, app_id)),
+        )
+}
+
 /// Abre el panel de control gráfico correspondiente (o Configuración de Pantalla como respaldo).
 pub fn open_gpu_control_panel(vendor: GpuVendor) -> Result<String, String> {
+    // `explorer.exe shell:AppsFolder` siempre "arranca" aunque el paquete no exista, por eso se verifica antes
     let launched = match vendor {
-        GpuVendor::Nvidia => Command::new("nvcplui.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .or_else(|_| {
-                Command::new("explorer.exe")
-                    .arg(r"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-            }),
-        GpuVendor::Amd => Command::new("explorer.exe")
-            .arg(r"shell:AppsFolder\AdvancedMicroDevicesInc-2.AMDRadeonSoftware_0a9344xs7nr4m!AMDRadeonSoftware")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn(),
-        GpuVendor::Intel | GpuVendor::Unknown => Command::new("cmd")
-            .args(["/C", "start", "", "ms-settings:display"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn(),
+        GpuVendor::Nvidia => {
+            program_files_exe(r"NVIDIA Corporation\Control Panel Client\nvcplui.exe")
+                .map(|exe| spawn_hidden(&mut Command::new(exe)))
+                .unwrap_or(false)
+                || spawn_hidden(&mut Command::new("nvcplui.exe"))
+                || open_store_app(NVIDIA_PANEL_APP_ID, "NVIDIACorp.NVIDIAControlPanel")
+        }
+        GpuVendor::Amd => {
+            program_files_exe(r"AMD\CNext\CNext\RadeonSoftware.exe")
+                .map(|exe| spawn_hidden(&mut Command::new(exe)))
+                .unwrap_or(false)
+                || open_store_app(AMD_PANEL_APP_ID, "AMDRadeonSoftware")
+        }
+        GpuVendor::Intel | GpuVendor::Unknown => false,
     };
 
-    if launched.is_ok() {
+    if launched {
         return Ok("Abriendo panel de pantalla de tu GPU...".to_string());
     }
 
-    Command::new("cmd")
-        .args(["/C", "start", "", "ms-settings:display"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|_| "No se pudo abrir la configuración de pantalla.".to_string())?;
-
-    Ok("Abriendo configuración de pantalla de Windows...".to_string())
+    if spawn_hidden(Command::new("cmd").args(["/C", "start", "", "ms-settings:display"])) {
+        Ok("Abriendo configuración de pantalla de Windows...".to_string())
+    } else {
+        Err("No se pudo abrir la configuración de pantalla.".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +406,14 @@ mod tests {
         assert_eq!(size_of::<NvTiming>(), 96);
         assert_eq!(size_of::<NvCustomDisplay>(), 144);
         assert_eq!(size_of::<NvTimingInput>(), 32);
+    }
+
+    #[test]
+    fn normalize_hz_keeps_valid_rates_and_defaults_invalid() {
+        assert_eq!(normalize_hz(50), 50);
+        assert_eq!(normalize_hz(144), 144);
+        assert_eq!(normalize_hz(0), 60);
+        assert_eq!(normalize_hz(1), 60);
     }
 
     #[test]

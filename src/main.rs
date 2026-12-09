@@ -13,18 +13,24 @@ mod window_stretch;
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::Duration;
 
 use app::AspectShiftApp;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 static ICON_RGBA_64: &[u8] = include_bytes!("../assets/icon_rgba.bin");
 
-/// Activa el modo oscuro nativo de Windows en la barra de título mediante DWM.
-fn enable_dark_titlebar_by_title(title: &str) {
-    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+/// Activa el modo oscuro nativo de Windows en la barra de título de la ventana propia mediante DWM.
+fn enable_dark_titlebar(cc: &eframe::CreationContext<'_>) {
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut c_void;
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
         if !hwnd.is_null() {
             let dark: i32 = 1;
             let _ = DwmSetWindowAttribute(
@@ -43,13 +49,28 @@ fn enable_dark_titlebar_by_title(title: &str) {
     }
 }
 
+/// Lee el valor numérico que sigue a una bandera CLI (p. ej. `--wait-pid 1234`).
+fn flag_value_u32(args: &[String], flag: &str) -> Option<u32> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+}
+
 fn main() -> eframe::Result<()> {
-    // Modo de diagnóstico rápido para comprobar monitores detectados desde consola o pruebas.
     let args: Vec<String> = std::env::args().collect();
+
+    // Tras una actualización: espera a que cierre la versión anterior (libera atajos) y borra su respaldo
+    if let Some(pid) = flag_value_u32(&args, "--wait-pid") {
+        updater::wait_for_process_exit(pid, Duration::from_secs(10));
+    }
+    updater::cleanup_previous_update();
+
     if args.iter().any(|a| a == "--register-start-menu") {
         let _ = integration::register_in_start_menu();
         return Ok(());
     }
+    // Modo de diagnóstico rápido para comprobar monitores detectados desde consola o pruebas.
     if args.iter().any(|a| a == "--verify") {
         let monitors = display::enumerate_monitors();
         let windows = window_stretch::scan_candidate_windows();
@@ -68,7 +89,10 @@ fn main() -> eframe::Result<()> {
             "detected_windows_count": windows.len(),
         });
         if let Ok(text) = serde_json::to_string_pretty(&report) {
-            let _ = std::fs::write("verify_report.json", &text);
+            // Se guarda junto a la configuración para no dejar archivos en el Escritorio
+            let path = config::AppConfig::config_path().with_file_name("verify_report.json");
+            let _ = std::fs::write(&path, &text);
+            println!("{}", path.display());
         }
         return Ok(());
     }
@@ -102,7 +126,7 @@ fn main() -> eframe::Result<()> {
         window_title,
         native_options,
         Box::new(move |cc| {
-            enable_dark_titlebar_by_title(window_title);
+            enable_dark_titlebar(cc);
             Ok(Box::new(AspectShiftApp::new(cc, ICON_RGBA_64, just_updated)))
         }),
     )
