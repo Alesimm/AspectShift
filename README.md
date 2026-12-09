@@ -33,9 +33,9 @@ La idea nació de querer contar con una herramienta ligera, rápida y portable p
 - **Creación directa de resoluciones personalizadas (NVIDIA) y acceso rápido a Panel GPU**: Si usas NVIDIA, permite registrar resoluciones directamente desde la app vía `nvapi64.dll`; en AMD o Intel muestra acceso directo al panel gráfico correspondiente cuando falta un modo.
 - **Confirmación de seguridad opcional y ventana siempre visible**: Desde **Opciones** puedes activar *Confirmar cambio* (revierte automáticamente tras 12 segundos si no confirmas) o mantener la ventana *Siempre visible* sobre otras aplicaciones.
 - **Aviso flotante en pantalla adaptado a DPI**: Muestra brevemente la resolución aplicada en la parte superior del monitor correspondiente sin robar foco ni bloquear clics.
-- **Ajuste opcional de ventana sin bordes**: Desde **Opciones** puedes elegir manualmente una ventana específica (o usar `Ctrl+Alt+B` sobre la ventana enfocada) para quitarle bordes y adaptarla a su propio monitor actual.
+- **Ajuste opcional de ventana sin bordes (reversible)**: Desde **Opciones** puedes elegir manualmente una ventana específica (o usar `Ctrl+Alt+B` sobre la ventana enfocada) para quitarle bordes y adaptarla a su propio monitor actual; vuelve a pulsar el botón o el atajo para restaurar sus bordes y posición originales.
 - **Atajos globales**: Hilo nativo de bajo consumo mediante `RegisterHotKey` con detección de conflictos.
-- **Actualizaciones integradas desde GitHub Releases**: Comprueba al iniciar y periódicamente cada 30 minutos en segundo plano (0% CPU en reposo) si existe una versión más nueva, permitiendo renovarse con un clic vía `WinHTTP` nativo y ver confirmación al reiniciar.
+- **Actualizaciones integradas desde GitHub Releases**: Comprueba al iniciar y periódicamente cada 30 minutos en segundo plano (0% CPU en reposo) si existe una versión más nueva, permitiendo renovarse con un clic vía `WinHTTP` nativo. La descarga se verifica con **SHA-256** y el ejecutable se reemplaza sin scripts intermedios (compatible con rutas con acentos, `ñ` o símbolos), restaurando la versión anterior si algo falla.
 
 ---
 
@@ -43,9 +43,9 @@ La idea nació de querer contar con una herramienta ligera, rápida y portable p
 
 | Combinación | Acción |
 | :--- | :--- |
-| `Ctrl + Alt + S` | Aplica la última resolución no panorámica utilizada |
-| `Ctrl + Alt + N` | Restaura la resolución nativa del monitor seleccionado |
-| `Ctrl + Alt + B` | Quita bordes a la ventana actualmente enfocada dentro de su propio monitor |
+| `Ctrl + Alt + S` | Aplica la última resolución no nativa utilizada en el monitor de la ventana enfocada |
+| `Ctrl + Alt + N` | Restaura la resolución nativa del monitor de la ventana enfocada |
+| `Ctrl + Alt + B` | Quita (o restaura) los bordes de la ventana enfocada dentro de su propio monitor |
 
 ---
 

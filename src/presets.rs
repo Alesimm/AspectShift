@@ -266,3 +266,32 @@ pub fn builtin_presets() -> Vec<ResolutionPreset> {
         },
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_ratio_labels_common_and_unusual_sizes() {
+        assert_eq!(format_aspect_ratio(1440, 1080), "4:3");
+        assert_eq!(format_aspect_ratio(1280, 1024), "5:4");
+        assert_eq!(format_aspect_ratio(1680, 1050), "16:10");
+        assert_eq!(format_aspect_ratio(1366, 768), "16:9");
+        assert_eq!(format_aspect_ratio(1080, 1080), "1:1");
+        assert_eq!(format_aspect_ratio(1280, 1080), "32:27");
+        assert_eq!(format_aspect_ratio(2560, 1080), "2.37:1");
+        assert_eq!(format_aspect_ratio(1920, 0), "—");
+    }
+
+    #[test]
+    fn builtin_presets_are_unique_and_labeled_consistently() {
+        let presets = builtin_presets();
+        let mut seen = std::collections::HashSet::new();
+        for p in &presets {
+            assert!(seen.insert((p.width, p.height)), "duplicado {}×{}", p.width, p.height);
+            assert!(!p.is_custom);
+            let bar = p.visual_bar_ratio();
+            assert!((0.42..=1.0).contains(&bar));
+        }
+    }
+}

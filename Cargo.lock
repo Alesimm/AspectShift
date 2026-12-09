@@ -8,6 +8,7 @@ version = "1.5.1"
 dependencies = [
  "eframe",
  "egui",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "windows-sys 0.59.0",
