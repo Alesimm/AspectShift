@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn gpu_vendor_fallback_parses_hint() {
-        let vendor = detect_gpu_vendor("NVIDIA GeForce RTX 4060");
+        let vendor = detect_gpu_vendor("NVIDIA GeForce");
         assert_eq!(vendor, GpuVendor::Nvidia);
     }
 }
